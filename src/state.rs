@@ -51,8 +51,6 @@ pub struct WinternitzSignature {
 /// Global factory configuration - singleton account
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
 pub struct QuipFactory {
-    /// Whether this factory is initialized
-    pub is_initialized: bool,
     /// Factory administrator (32-byte pubkey)
     pub admin: [u8; 32],
     /// Fee for creating new wallets (in satoshis)
@@ -65,33 +63,38 @@ pub struct QuipFactory {
     pub total_wallets: u64,
     /// Accumulated fees ready for withdrawal
     pub accumulated_fees: u64,
-    /// Factory bump seed (for address derivation verification)
+    /// PDA bump seed (required for invoke_signed in CPIs)
     pub bump: u8,
 }
 
 impl QuipFactory {
-    pub const SPACE: usize = 1 + // is_initialized
-        32 + // admin
+    pub const SPACE: usize = 32 + // admin
         8 + // creation_fee
         8 + // transfer_fee
         8 + // execute_fee
         8 + // total_wallets
         8 + // accumulated_fees
         1; // bump
-    // = 74 bytes (no discriminator in arch-program)
+    // = 73 bytes (no discriminator in arch-program)
+
+    /// Accumulate a fee into the factory's fee pool (saturating to prevent overflow)
+    pub fn accumulate_fee(&mut self, fee: u64) {
+        self.accumulated_fees = self.accumulated_fees.saturating_add(fee);
+    }
 }
 
 // =============================================================================
 // Wallet Account
 // =============================================================================
 
+/// Current wallet state version for migration support
+pub const VERSION: u8 = 1;
+
 /// Per-user Quip wallet with post-quantum security
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
 pub struct QuipWallet {
-    /// Whether this wallet is initialized
-    pub is_initialized: bool,
-    /// Factory that created this wallet
-    pub factory: [u8; 32],
+    /// Wallet state version for migration support
+    pub version: u8,
     /// Classical key owner
     pub owner: [u8; 32],
     /// Current WOTS+ public key (post-quantum owner)
@@ -102,60 +105,30 @@ pub struct QuipWallet {
     pub last_activity: i64,
     /// Number of transactions performed
     pub transaction_count: u64,
-    /// Wallet bump seed (for address derivation verification)
+    /// PDA bump seed (required for invoke_signed in CPIs)
     pub bump: u8,
 }
 
 impl QuipWallet {
-    pub const SPACE: usize = 1 + // is_initialized
-        32 + // factory
-        32 + // owner
-        64 + // pq_owner (WinternitzPublicKey)
-        8 + // created_at
-        8 + // last_activity
-        8 + // transaction_count
-        1; // bump
-    // = 154 bytes
-}
+    pub const SPACE: usize =
+        32 +  // owner
+        64 +  // pq_owner (WinternitzPublicKey)
+        8 +   // created_at
+        8 +   // last_activity
+        8 +   // transaction_count
+        1 +   // bump
+        1;    // version
+    // = 122 bytes
 
-// =============================================================================
-// Storage Accounts (for chunked data uploads)
-// =============================================================================
+    /// Rotate the WOTS+ key after a transaction (key can only be used once)
+    pub fn rotate_key(&mut self, new_pq_owner: WinternitzPublicKey) {
+        self.pq_owner = new_pq_owner;
+    }
 
-/// Temporary storage for WOTS+ signatures
-/// Used to upload large signatures across multiple transactions
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
-pub struct SignatureStorage {
-    /// Whether this storage is initialized
-    pub is_initialized: bool,
-    /// Signature data (up to 2200 bytes)
-    pub signature_data: Vec<u8>,
-}
-
-impl SignatureStorage {
-    pub const MAX_SIGNATURE_SIZE: usize = 2200;
-    pub const SPACE: usize = 1 + // is_initialized
-        4 + // Vec length prefix (Borsh uses u32)
-        Self::MAX_SIGNATURE_SIZE;
-    // = 2205 bytes
-}
-
-/// Temporary storage for instruction operation data
-/// Used to upload instruction data across multiple transactions
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
-pub struct OpdataStorage {
-    /// Whether this storage is initialized
-    pub is_initialized: bool,
-    /// Operation data (up to 1024 bytes)
-    pub opdata: Vec<u8>,
-}
-
-impl OpdataStorage {
-    pub const MAX_OPDATA_SIZE: usize = 1024;
-    pub const SPACE: usize = 1 + // is_initialized
-        4 + // Vec length prefix (Borsh uses u32)
-        Self::MAX_OPDATA_SIZE;
-    // = 1029 bytes
+    /// Increment transaction count (saturating to prevent overflow)
+    pub fn increment_transaction_count(&mut self) {
+        self.transaction_count = self.transaction_count.saturating_add(1);
+    }
 }
 
 // =============================================================================

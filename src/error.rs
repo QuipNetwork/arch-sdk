@@ -50,24 +50,6 @@ pub enum QuipError {
     #[error("Invalid instruction data format")]
     InvalidInstructionData,
 
-    #[error("Invalid chunk index")]
-    InvalidChunkIndex,
-
-    #[error("Chunk data too large")]
-    ChunkDataTooLarge,
-
-    #[error("Invalid message hash")]
-    InvalidMessageHash,
-
-    #[error("Signature storage not initialized")]
-    SignatureStorageNotInitialized,
-
-    #[error("Signature data too large")]
-    SignatureDataTooLarge,
-
-    #[error("Opdata storage not initialized")]
-    OpdataStorageNotInitialized,
-
     #[error("Unsupported recipient account type")]
     UnsupportedRecipientType,
 
@@ -85,6 +67,30 @@ pub enum QuipError {
 
     #[error("Invalid account derivation")]
     InvalidAccountDerivation,
+
+    #[error("Account not owned by program")]
+    IncorrectProgramOwner,
+
+    #[error("Account not writable")]
+    AccountNotWritable,
+
+    #[error("Insufficient BTC balance in wallet UTXO")]
+    InsufficientBtcBalance,
+
+    #[error("UTXO is not owned by wallet account")]
+    UtxoNotOwnedByWallet,
+
+    #[error("Change amount is below dust limit (must be >= 330 sats or 0)")]
+    ChangeBelowDustLimit,
+
+    #[error("Anchor UTXO change would be below dust limit (must maintain >= 330 sats)")]
+    AnchorChangeBelowDustLimit,
+
+    #[error("Transfer amount must be greater than zero")]
+    ZeroAmountTransfer,
+
+    #[error("Recipient script pubkey cannot be empty")]
+    EmptyRecipientScript,
 }
 
 impl From<QuipError> for ProgramError {

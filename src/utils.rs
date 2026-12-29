@@ -15,130 +15,84 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use arch_program::{account::AccountInfo, program_error::ProgramError, pubkey::Pubkey};
+use arch_program::{
+    account::AccountInfo,
+    program::invoke_signed,
+    program_error::ProgramError,
+    pubkey::Pubkey,
+    system_instruction,
+    system_program,
+};
 #[cfg(feature = "debug")]
 use arch_program::msg;
+use borsh::{BorshDeserialize, BorshSerialize};
 use hashsigs::{PublicKey, WOTSPlus};
 
 use crate::error::QuipError;
-use crate::state::{CpiAccountMeta, WinternitzPublicKey, WinternitzSignature};
+use crate::state::{CpiAccountMeta, QuipFactory, WinternitzPublicKey, WinternitzSignature};
 
 // =============================================================================
-// Address Derivation
+// PDA Address Derivation
 // =============================================================================
 
-/// Derive the factory address from seeds
-/// In ArchVM, we use deterministic hashing instead of Solana's PDA mechanism
-pub fn derive_factory_address(program_id: &Pubkey) -> [u8; 32] {
-    let mut data = Vec::new();
-    data.extend_from_slice(b"factory");
-    data.extend_from_slice(program_id.as_ref());
-    keccak256_hash(&data)
+/// Derive factory PDA address using Arch's native PDA mechanism
+/// Returns (pubkey_bytes, bump)
+pub fn derive_factory_address(program_id: &Pubkey) -> ([u8; 32], u8) {
+    let (pda, bump) = Pubkey::find_program_address(&[b"factory"], program_id);
+    (pda.serialize(), bump)
 }
 
-/// Derive a wallet address from owner and vault_id
+/// Derive wallet PDA address using Arch's native PDA mechanism
+/// Returns (pubkey_bytes, bump)
 pub fn derive_wallet_address(
     program_id: &Pubkey,
     owner: &[u8; 32],
     vault_id: &[u8; 32],
-) -> [u8; 32] {
-    let mut data = Vec::new();
-    data.extend_from_slice(b"wallet");
-    data.extend_from_slice(owner);
-    data.extend_from_slice(vault_id);
-    data.extend_from_slice(program_id.as_ref());
-    keccak256_hash(&data)
-}
-
-/// Derive signature storage address
-pub fn derive_signature_storage_address(program_id: &Pubkey, owner: &[u8; 32]) -> [u8; 32] {
-    let mut data = Vec::new();
-    data.extend_from_slice(b"signature");
-    data.extend_from_slice(owner);
-    data.extend_from_slice(program_id.as_ref());
-    keccak256_hash(&data)
-}
-
-/// Derive opdata storage address
-pub fn derive_opdata_storage_address(program_id: &Pubkey, owner: &[u8; 32]) -> [u8; 32] {
-    let mut data = Vec::new();
-    data.extend_from_slice(b"opdata");
-    data.extend_from_slice(owner);
-    data.extend_from_slice(program_id.as_ref());
-    keccak256_hash(&data)
+) -> ([u8; 32], u8) {
+    let (pda, bump) = Pubkey::find_program_address(
+        &[b"wallet", owner.as_ref(), vault_id.as_ref()],
+        program_id,
+    );
+    (pda.serialize(), bump)
 }
 
 // =============================================================================
 // Account Derivation Verification
 // =============================================================================
 
-/// Verify that an account key matches the expected factory address
+/// Verify that an account key matches the expected factory address and return bump
 pub fn verify_factory_address(
     program_id: &Pubkey,
     account_key: &[u8; 32],
-) -> Result<(), ProgramError> {
-    let expected = derive_factory_address(program_id);
+) -> Result<u8, ProgramError> {
+    let (expected, bump) = derive_factory_address(program_id);
     if *account_key != expected {
         return Err(QuipError::InvalidAccountDerivation.into());
     }
-    Ok(())
+    Ok(bump)
 }
 
-/// Verify that an account key matches the expected wallet address
+/// Verify that an account key matches the expected wallet address and return bump
 pub fn verify_wallet_address(
     program_id: &Pubkey,
     owner: &[u8; 32],
     vault_id: &[u8; 32],
     account_key: &[u8; 32],
-) -> Result<(), ProgramError> {
-    let expected = derive_wallet_address(program_id, owner, vault_id);
+) -> Result<u8, ProgramError> {
+    let (expected, bump) = derive_wallet_address(program_id, owner, vault_id);
     if *account_key != expected {
         return Err(QuipError::InvalidAccountDerivation.into());
     }
-    Ok(())
-}
-
-/// Verify that an account key matches the expected signature storage address
-pub fn verify_signature_storage_address(
-    program_id: &Pubkey,
-    owner: &[u8; 32],
-    account_key: &[u8; 32],
-) -> Result<(), ProgramError> {
-    let expected = derive_signature_storage_address(program_id, owner);
-    if *account_key != expected {
-        return Err(QuipError::InvalidAccountDerivation.into());
-    }
-    Ok(())
-}
-
-/// Verify that an account key matches the expected opdata storage address
-pub fn verify_opdata_storage_address(
-    program_id: &Pubkey,
-    owner: &[u8; 32],
-    account_key: &[u8; 32],
-) -> Result<(), ProgramError> {
-    let expected = derive_opdata_storage_address(program_id, owner);
-    if *account_key != expected {
-        return Err(QuipError::InvalidAccountDerivation.into());
-    }
-    Ok(())
+    Ok(bump)
 }
 
 // =============================================================================
-// Keccak256 Hash Function
+// Keccak256 Hash Function (for WOTS+ signatures)
 // =============================================================================
 
-/// Compute Keccak256 hash using hashsigs' implementation
+/// Compute Keccak256 hash for WOTS+ signature verification
 fn keccak256_hash(data: &[u8]) -> [u8; 32] {
-    use sha3::{Digest, Keccak256};
-    let mut hasher = Keccak256::new();
-    hasher.update(data);
-    hasher.finalize().into()
-}
-
-/// Generate a vault ID from a seed string
-pub fn generate_vault_id(seed: &str) -> [u8; 32] {
-    keccak256_hash(seed.as_bytes())
+    arch_program::hashing_functions::keccak256(data).0
 }
 
 // =============================================================================
@@ -273,35 +227,231 @@ pub fn create_change_owner_message(
     message
 }
 
+/// Create a message for BTC transfer operations
+/// Message format: current_key || next_key || len(script_pubkey) as u32 LE || script_pubkey || amount || source_utxo_txid || source_utxo_vout
+pub fn create_btc_transfer_message(
+    current_key: &WinternitzPublicKey,
+    next_key: &WinternitzPublicKey,
+    recipient_script_pubkey: &[u8],
+    amount: u64,
+    source_utxo: &arch_program::utxo::UtxoMeta,
+) -> Vec<u8> {
+    let mut message = Vec::new();
+    message.extend_from_slice(&current_key.public_seed);
+    message.extend_from_slice(&current_key.public_key_hash);
+    message.extend_from_slice(&next_key.public_seed);
+    message.extend_from_slice(&next_key.public_key_hash);
+    message.extend_from_slice(&(recipient_script_pubkey.len() as u32).to_le_bytes());
+    message.extend_from_slice(recipient_script_pubkey);
+    message.extend_from_slice(&amount.to_le_bytes());
+    message.extend_from_slice(source_utxo.txid()); // 32 bytes
+    message.extend_from_slice(&source_utxo.vout().to_le_bytes()); // 4 bytes
+    message
+}
+
 // =============================================================================
-// Value Transfer
+// Value Transfer (Lamports/ARCH tokens)
 // =============================================================================
 
-/// Transfer value (satoshis) from one account to another
-/// 
-/// In ArchVM, value transfer is accomplished via the UTXO model at the
-/// transaction level, not within program execution. The program's role is to
-/// authorize the transfer through signature verification (which we do via WOTS+).
-/// 
-/// The actual Bitcoin UTXO manipulation is handled by the ArchVM runtime
-/// based on the transaction inputs/outputs, not by the program directly.
-/// 
-/// This function validates the transfer authorization has been properly verified
-/// and logs the intended transfer. The ArchVM runtime handles the actual
-/// satoshi movement based on the transaction structure.
-pub fn transfer_value(
-    _from: &AccountInfo,
-    _to: &AccountInfo,
-    _amount: u64,
+/// Transfer lamports (ARCH tokens) from a PDA to another account.
+///
+/// This function transfers the native ARCH token (lamports) between accounts
+/// by directly manipulating lamport balances. This approach is required because
+/// the system program's transfer instruction does not allow transfers FROM accounts
+/// that have data (like our wallet/factory PDAs).
+///
+/// The system program can only transfer from accounts it owns. Once an account
+/// stores custom data, its ownership transfers to the program, and the System
+/// Program cannot transfer SOL from accounts it doesn't own.
+///
+/// ## Parameters
+///
+/// - `from`: Source account (must be a PDA owned by this program)
+/// - `to`: Destination account
+/// - `amount`: Amount of lamports to transfer
+///
+/// ## Returns
+///
+/// Returns `Ok(())` on successful transfer, or a `ProgramError` if the
+/// transfer fails (e.g., insufficient funds).
+pub fn transfer_value<'a>(
+    from: &AccountInfo<'a>,
+    to: &AccountInfo<'a>,
+    amount: u64,
 ) -> Result<(), ProgramError> {
-    // In ArchVM's UTXO model, value transfers are specified in the transaction
-    // inputs and outputs, not manipulated directly by the program.
-    // 
-    // The program's job is to:
-    // 1. Verify the WOTS+ signature authorizes this transfer (done before calling this)
-    // 2. Update program state to reflect the transfer (done in the caller)
-    // 
-    // The ArchVM runtime handles the actual Bitcoin UTXO manipulation.
-    // This is a no-op because the authorization is already verified.
+    // Skip zero-amount transfers
+    if amount == 0 {
+        return Ok(());
+    }
+
+    // Verify sufficient balance
+    if from.lamports() < amount {
+        return Err(ProgramError::InsufficientFunds);
+    }
+
+    // Direct lamport manipulation - required for PDAs with data
+    // (system_instruction::transfer fails with "invalid program argument")
+    **from.try_borrow_mut_lamports()? -= amount;
+    **to.try_borrow_mut_lamports()? += amount;
+
     Ok(())
 }
+
+/// Transfer lamports (ARCH tokens) from a signer account to another account.
+///
+/// This function is used when the source account is a regular signer (not a PDA),
+/// such as when a user pays the wallet creation fee during deposit.
+///
+/// ## Parameters
+///
+/// - `from`: Source account (must be a signer)
+/// - `to`: Destination account
+/// - `amount`: Amount of lamports to transfer
+///
+/// ## Returns
+///
+/// Returns `Ok(())` on successful transfer, or a `ProgramError` if the
+/// transfer fails (e.g., insufficient funds, invalid accounts).
+pub fn transfer_value_from_signer<'a>(
+    from: &AccountInfo<'a>,
+    to: &AccountInfo<'a>,
+    amount: u64,
+) -> Result<(), ProgramError> {
+    use arch_program::program::invoke;
+
+    // Skip zero-amount transfers
+    if amount == 0 {
+        return Ok(());
+    }
+
+    // Create the system instruction for transferring lamports
+    let ix = system_instruction::transfer(from.key, to.key, amount);
+
+    // Execute the transfer using invoke since 'from' is a signer
+    invoke(&ix, &[from.clone(), to.clone()])
+}
+
+// =============================================================================
+// System Program Verification
+// =============================================================================
+
+/// Verify that the provided account is the system program
+pub fn verify_system_program(account: &AccountInfo) -> Result<(), ProgramError> {
+    if account.key != &system_program::SYSTEM_PROGRAM_ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    Ok(())
+}
+
+// =============================================================================
+// PDA Account Creation
+// =============================================================================
+
+/// Create a PDA account using Arch Network's anchoring mechanism.
+///
+/// This function creates a new PDA account by anchoring it to a Bitcoin UTXO.
+/// The account will be owned by the specified program after creation.
+///
+/// ## Parameters
+///
+/// - `payer`: Account paying for the creation (must be signer)
+/// - `pda_account`: The PDA account to create
+/// - `space`: Size of the account data in bytes
+/// - `owner_program`: The program that will own this account
+/// - `utxo`: The Bitcoin UTXO to anchor the account creation to
+/// - `signer_seeds`: Seeds for signing the creation (including bump)
+///
+/// ## Returns
+///
+/// Returns `Ok(())` on success, or a `ProgramError` if creation fails.
+pub fn create_pda_account<'a>(
+    payer: &AccountInfo<'a>,
+    pda_account: &AccountInfo<'a>,
+    space: usize,
+    owner_program: &Pubkey,
+    utxo: &arch_program::utxo::UtxoMeta,
+    signer_seeds: &[&[u8]],
+) -> Result<(), ProgramError> {
+    use arch_program::system_instruction::create_account_with_anchor;
+    use arch_program::rent::minimum_rent;
+
+    let ix = create_account_with_anchor(
+        payer.key,
+        pda_account.key,
+        minimum_rent(space),
+        space as u64,
+        owner_program,
+        utxo.txid().try_into().map_err(|_| ProgramError::InvalidInstructionData)?,
+        utxo.vout(),
+    );
+
+    invoke_signed(&ix, &[pda_account.clone(), payer.clone()], &[signer_seeds])
+}
+
+// =============================================================================
+// Balance Checks
+// =============================================================================
+
+/// Check if an account has sufficient balance for an operation
+pub fn check_sufficient_balance(
+    account: &AccountInfo,
+    required_amount: u64,
+) -> Result<(), ProgramError> {
+    if account.lamports() < required_amount {
+        return Err(QuipError::InsufficientWalletBalance.into());
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Account Validation Helpers
+// =============================================================================
+
+/// Require that an account is a signer
+pub fn require_signer(account: &AccountInfo) -> Result<(), ProgramError> {
+    if !account.is_signer {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    Ok(())
+}
+
+/// Require that the given admin key matches the factory's admin
+pub fn require_admin(factory: &QuipFactory, admin_key: &[u8; 32]) -> Result<(), ProgramError> {
+    if factory.admin != *admin_key {
+        return Err(QuipError::UnauthorizedSigner.into());
+    }
+    Ok(())
+}
+
+// =============================================================================
+// State Serialization Helpers
+// =============================================================================
+
+/// Load and deserialize state from an account
+pub fn load_state<T: BorshDeserialize>(account: &AccountInfo) -> Result<T, ProgramError> {
+    T::try_from_slice(&account.data.borrow())
+        .map_err(|_| ProgramError::InvalidAccountData)
+}
+
+/// Serialize and save state to an account
+pub fn save_state<T: BorshSerialize>(state: &T, account: &AccountInfo) -> Result<(), ProgramError> {
+    state.serialize(&mut &mut account.data.borrow_mut()[..])
+        .map_err(|_| ProgramError::InvalidAccountData)
+}
+
+// =============================================================================
+// Signature Verification Helper
+// =============================================================================
+
+/// Verify a WOTS+ signature and return an error if invalid
+pub fn require_valid_signature(
+    public_key: &WinternitzPublicKey,
+    message: &[u8],
+    signature: &WinternitzSignature,
+) -> Result<(), ProgramError> {
+    if !verify_winternitz_signature(public_key, message, signature)? {
+        return Err(QuipError::InvalidWotsSignature.into());
+    }
+    Ok(())
+}
+

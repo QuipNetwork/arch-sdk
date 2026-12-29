@@ -16,28 +16,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use arch_program::{
-    account::{AccountInfo, AccountMeta},
+    account::{AccountInfo, AccountMeta, next_account_info},
+    bitcoin::{
+        self, absolute::LockTime, transaction::Version,
+        Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+    },
+    helper::add_state_transition,
+    input_to_sign::InputToSign,
     instruction::Instruction,
     msg,
-    program::invoke,
+    program::{
+        get_account_script_pubkey, get_bitcoin_block_height, get_bitcoin_tx_output_value,
+        invoke, invoke_signed, set_transaction_to_sign, validate_utxo_ownership,
+    },
     program_error::ProgramError,
     pubkey::Pubkey,
+    system_instruction::sign_input,
 };
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::BorshDeserialize;
 
 use crate::error::QuipError;
 use crate::instruction::QuipInstruction;
-use crate::state::*;
+use crate::state::{VERSION, *};
+use crate::utils::{load_state, require_admin, require_signer, require_valid_signature, save_state};
 
 /// Program result type
 pub type ProgramResult = Result<(), ProgramError>;
 
-/// Helper to get next account from iterator
-fn next_account_info<'a, I: Iterator<Item = &'a AccountInfo<'a>>>(
-    iter: &mut I,
-) -> Result<&'a AccountInfo<'a>, ProgramError> {
-    iter.next().ok_or(ProgramError::NotEnoughAccountKeys)
-}
+/// Bitcoin dust limit for P2TR (Taproot) outputs.
+/// Outputs below this value are rejected by Bitcoin nodes as non-standard.
+/// Confirmed via integration tests: 0-sat change outputs cause the Arch
+/// runtime to silently revert all program state changes.
+const BTC_DUST_LIMIT: u64 = 330;
 
 /// Helper to convert Pubkey to bytes
 fn pubkey_to_bytes(pubkey: &Pubkey) -> [u8; 32] {
@@ -59,6 +69,7 @@ pub fn process_instruction<'a>(
             creation_fee,
             transfer_fee,
             execute_fee,
+            factory_utxo,
         } => {
             msg!("Instruction: InitializeFactory");
             process_initialize_factory(
@@ -68,23 +79,24 @@ pub fn process_instruction<'a>(
                 creation_fee,
                 transfer_fee,
                 execute_fee,
+                factory_utxo,
             )
         }
 
         QuipInstruction::DepositToWinternitz {
             vault_id,
-            to,
-            pq_to,
-            initial_deposit,
+            pq_owner,
+            deposit,
+            wallet_utxo,
         } => {
             msg!("Instruction: DepositToWinternitz");
             process_deposit_to_winternitz(
                 program_id,
                 accounts,
                 vault_id,
-                to,
-                pq_to,
-                initial_deposit,
+                pq_owner,
+                deposit,
+                wallet_utxo,
             )
         }
 
@@ -92,39 +104,26 @@ pub fn process_instruction<'a>(
             vault_id,
             pq_next,
             amount,
+            signature,
         } => {
             msg!("Instruction: TransferWithWinternitz");
-            process_transfer_with_winternitz(program_id, accounts, vault_id, pq_next, amount)
+            process_transfer_with_winternitz(program_id, accounts, vault_id, pq_next, amount, signature)
         }
 
         QuipInstruction::ExecuteWithWinternitz {
             pq_next,
             vault_id,
+            instruction_data,
             account_metas,
+            signature,
         } => {
             msg!("Instruction: ExecuteWithWinternitz");
-            process_execute_with_winternitz(program_id, accounts, pq_next, vault_id, account_metas)
+            process_execute_with_winternitz(program_id, accounts, pq_next, vault_id, instruction_data, account_metas, signature)
         }
 
-        QuipInstruction::ChangePqOwner { vault_id, pq_next } => {
+        QuipInstruction::ChangePqOwner { vault_id, pq_next, signature } => {
             msg!("Instruction: ChangePqOwner");
-            process_change_pq_owner(program_id, accounts, vault_id, pq_next)
-        }
-
-        QuipInstruction::StoreSignature {
-            chunk_data,
-            is_first_chunk,
-        } => {
-            msg!("Instruction: StoreSignature");
-            process_store_signature(program_id, accounts, chunk_data, is_first_chunk)
-        }
-
-        QuipInstruction::StoreOpdata {
-            opdata_chunk,
-            is_first_chunk,
-        } => {
-            msg!("Instruction: StoreOpdata");
-            process_store_opdata(program_id, accounts, opdata_chunk, is_first_chunk)
+            process_change_pq_owner(program_id, accounts, vault_id, pq_next, signature)
         }
 
         QuipInstruction::UpdateFees {
@@ -145,6 +144,29 @@ pub fn process_instruction<'a>(
             msg!("Instruction: TransferOwnership");
             process_transfer_ownership(program_id, accounts, new_admin)
         }
+
+        QuipInstruction::BtcTransferWithWinternitz {
+            vault_id,
+            pq_next,
+            amount,
+            recipient_script_pubkey,
+            fee_tx,
+            source_utxo,
+            signature,
+        } => {
+            msg!("Instruction: BtcTransferWithWinternitz");
+            process_btc_transfer_with_winternitz(
+                program_id,
+                accounts,
+                vault_id,
+                pq_next,
+                amount,
+                recipient_script_pubkey,
+                fee_tx,
+                source_utxo,
+                signature,
+            )
+        }
     }
 }
 
@@ -159,43 +181,45 @@ fn process_initialize_factory<'a>(
     creation_fee: u64,
     transfer_fee: u64,
     execute_fee: u64,
+    factory_utxo: arch_program::utxo::UtxoMeta,
 ) -> ProgramResult {
     let account_info_iter = &mut accounts.iter();
     let factory_info = next_account_info(account_info_iter)?;
-    let _payer_info = next_account_info(account_info_iter)?;
-    let _system_program_info = next_account_info(account_info_iter)?;
+    let payer_info = next_account_info(account_info_iter)?;
+    let system_program_info = next_account_info(account_info_iter)?;
 
-    // Verify factory account derivation
-    crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    // Verify system program
+    crate::utils::verify_system_program(system_program_info)?;
 
-    // Check if factory is already initialized
-    let factory_data = factory_info.try_borrow_data()?;
-    if !factory_data.is_empty() {
-        // Try to deserialize to check is_initialized flag
-        if let Ok(existing_factory) = QuipFactory::try_from_slice(&factory_data) {
-            if existing_factory.is_initialized {
-                return Err(QuipError::FactoryAlreadyInitialized.into());
-            }
-        }
-    }
-    drop(factory_data);
+    // Verify factory account derivation and get bump
+    let factory_bump = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+
+    // Create PDA account (will fail naturally if called a second time)
+    // This makes `is_initialized` implicit - account existence implies initialization since
+    // factories can only be created via initialize instruction, and creation + initialization are atomic.
+    let factory_seeds: &[&[u8]] = &[b"factory", &[factory_bump]];
+    crate::utils::create_pda_account(
+        payer_info,
+        factory_info,
+        QuipFactory::SPACE,
+        program_id,
+        &factory_utxo,
+        factory_seeds,
+    )?;
 
     // Create factory state
     let factory = QuipFactory {
-        is_initialized: true,
         admin,
         creation_fee,
         transfer_fee,
         execute_fee,
         total_wallets: 0,
         accumulated_fees: 0,
-        bump: 0, // ArchVM doesn't use bumps like Solana PDAs
+        bump: factory_bump, // PDA bump seed for invoke_signed
     };
 
     // Serialize and write to account
-    let mut data = factory_info.try_borrow_mut_data()?;
-    factory.serialize(&mut &mut data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    save_state(&factory, factory_info)?;
 
     msg!("Factory initialized with admin: {}", hex::encode(admin));
     Ok(())
@@ -205,83 +229,87 @@ fn process_deposit_to_winternitz<'a>(
     program_id: &Pubkey,
     accounts: &'a [AccountInfo<'a>],
     vault_id: [u8; 32],
-    to: [u8; 32],
-    pq_to: WinternitzPublicKey,
-    initial_deposit: u64,
+    pq_owner: WinternitzPublicKey,
+    deposit: u64,
+    wallet_utxo: arch_program::utxo::UtxoMeta,
 ) -> ProgramResult {
     let account_info_iter = &mut accounts.iter();
     let factory_info = next_account_info(account_info_iter)?;
     let wallet_info = next_account_info(account_info_iter)?;
-    let _owner_info = next_account_info(account_info_iter)?;
-    let payer_info = next_account_info(account_info_iter)?;
-    let _system_program_info = next_account_info(account_info_iter)?;
+    // Owner pays for wallet creation and deposit
+    let owner_info = next_account_info(account_info_iter)?;
+    let system_program_info = next_account_info(account_info_iter)?;
 
-    // Verify payer is signer
-    if !payer_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    // Verify system program
+    crate::utils::verify_system_program(system_program_info)?;
 
-    // Verify account derivations
-    crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
-    crate::utils::verify_wallet_address(program_id, &to, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
+    // Verify owner is signer
+    require_signer(owner_info).map_err(|_| QuipError::UnauthorizedSigner)?;
 
-    // Check if wallet already exists
-    let wallet_data = wallet_info.try_borrow_data()?;
-    if !wallet_data.is_empty() {
-        if let Ok(existing_wallet) = QuipWallet::try_from_slice(&wallet_data) {
-            if existing_wallet.is_initialized {
-                return Err(QuipError::WalletAlreadyExists.into());
-            }
-        }
-    }
-    drop(wallet_data);
+    // Derive owner bytes from signer
+    let owner = pubkey_to_bytes(owner_info.key);
 
-    // Load and update factory
-    let factory_data = factory_info.try_borrow_data()?;
-    let mut factory = QuipFactory::try_from_slice(&factory_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
+    // Verify account derivations and get bumps (implies program ownership for PDAs)
+    let _ = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    let wallet_bump = crate::utils::verify_wallet_address(program_id, &owner, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
 
-    // Transfer creation fee from payer to factory
-    crate::utils::transfer_value(payer_info, factory_info, factory.creation_fee)?;
+    // Load factory early for balance check
+    let mut factory: QuipFactory = load_state(factory_info)?;
 
-    // Update accumulated fees counter
-    factory.accumulated_fees = factory
-        .accumulated_fees
-        .checked_add(factory.creation_fee)
+    // Pre-check owner balance for creation fee + deposit (fail-fast)
+    let total_required = factory.creation_fee
+        .checked_add(deposit)
         .ok_or(ProgramError::ArithmeticOverflow)?;
+    crate::utils::check_sufficient_balance(owner_info, total_required)?;
+
+    // Create wallet PDA account (will fail if wallet already exists via system program CPI)
+    let wallet_seeds: &[&[u8]] = &[b"wallet", owner.as_ref(), vault_id.as_ref(), &[wallet_bump]];
+    crate::utils::create_pda_account(
+        owner_info,
+        wallet_info,
+        QuipWallet::SPACE,
+        program_id,
+        &wallet_utxo,
+        wallet_seeds,
+    )?;
+
+    // Transfer creation fee from owner to factory
+    crate::utils::transfer_value_from_signer(owner_info, factory_info, factory.creation_fee)?;
+
+    // Transfer deposit from owner to wallet
+    if deposit > 0 {
+        crate::utils::transfer_value_from_signer(owner_info, wallet_info, deposit)?;
+    }
+
+    // Update factory counters
+    factory.accumulate_fee(factory.creation_fee);
     factory.total_wallets = factory
         .total_wallets
         .checked_add(1)
         .ok_or(ProgramError::ArithmeticOverflow)?;
 
     // Create wallet state
+    let current_block = get_bitcoin_block_height() as i64;
     let wallet = QuipWallet {
-        is_initialized: true,
-        factory: pubkey_to_bytes(factory_info.key),
-        owner: to,
-        pq_owner: pq_to,
-        created_at: 0, // TODO: Get current timestamp from ArchVM
-        last_activity: 0,
+        version: VERSION,
+        owner,
+        pq_owner,
+        created_at: current_block,
+        last_activity: current_block,
         transaction_count: 0,
-        bump: 0,
+        bump: wallet_bump,
     };
 
-    // Serialize states
-    let mut factory_data = factory_info.try_borrow_mut_data()?;
-    factory.serialize(&mut &mut factory_data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
-
-    let mut wallet_data = wallet_info.try_borrow_mut_data()?;
-    wallet.serialize(&mut &mut wallet_data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    // Serialize wallet and factory state
+    save_state(&wallet, wallet_info)?;
+    save_state(&factory, factory_info)?;
 
     msg!(
         "Wallet created with vault_id: {}, deposit: {}",
         hex::encode(vault_id),
-        initial_deposit
+        deposit
     );
+
     Ok(())
 }
 
@@ -291,57 +319,34 @@ fn process_transfer_with_winternitz<'a>(
     vault_id: [u8; 32],
     pq_next: WinternitzPublicKey,
     amount: u64,
+    signature: WinternitzSignature,
 ) -> ProgramResult {
     let account_info_iter = &mut accounts.iter();
     let factory_info = next_account_info(account_info_iter)?;
     let wallet_info = next_account_info(account_info_iter)?;
     let recipient_info = next_account_info(account_info_iter)?;
-    let payer_info = next_account_info(account_info_iter)?;
-    let _system_program_info = next_account_info(account_info_iter)?;
-    let signature_storage_info = next_account_info(account_info_iter)?;
+    let owner_info = next_account_info(account_info_iter)?;
 
-    // Verify payer is signer
-    if !payer_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    // Verify owner is signer
+    require_signer(owner_info).map_err(|_| QuipError::UnauthorizedSigner)?;
 
-    let payer_bytes = pubkey_to_bytes(payer_info.key);
+    let owner = pubkey_to_bytes(owner_info.key);
 
-    // Verify account derivations
-    crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
-    crate::utils::verify_wallet_address(program_id, &payer_bytes, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
-    crate::utils::verify_signature_storage_address(program_id, &payer_bytes, &pubkey_to_bytes(signature_storage_info.key))?;
+    // Verify account derivations (implies program ownership for PDAs)
+    let _ = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    let _ = crate::utils::verify_wallet_address(program_id, &owner, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
 
     // Load states
-    let factory_data = factory_info.try_borrow_data()?;
-    let mut factory = QuipFactory::try_from_slice(&factory_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
+    let mut factory: QuipFactory = load_state(factory_info)?;
+    let mut wallet: QuipWallet = load_state(wallet_info)?;
 
-    let wallet_data = wallet_info.try_borrow_data()?;
-    let mut wallet = QuipWallet::try_from_slice(&wallet_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(wallet_data);
+    // Pre-check wallet balance: fee + transfer amount
+    let total_required = factory.transfer_fee
+        .checked_add(amount)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    crate::utils::check_sufficient_balance(wallet_info, total_required)?;
 
-    let sig_data = signature_storage_info.try_borrow_data()?;
-    let signature_storage = SignatureStorage::try_from_slice(&sig_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(sig_data);
-
-    // Verify payer is wallet owner
-    if pubkey_to_bytes(payer_info.key) != wallet.owner {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
-
-    // Verify signature storage is initialized
-    if !signature_storage.is_initialized {
-        return Err(QuipError::SignatureStorageNotInitialized.into());
-    }
-
-    // Create and verify signature
-    let signature = WinternitzSignature {
-        signature_data: signature_storage.signature_data.clone(),
-    };
+    // Verify signature
     let recipient_bytes = pubkey_to_bytes(recipient_info.key);
     let message = crate::utils::create_transfer_message(
         &wallet.pq_owner,
@@ -349,41 +354,25 @@ fn process_transfer_with_winternitz<'a>(
         &recipient_bytes,
         amount,
     );
+    require_valid_signature(&wallet.pq_owner, &message, &signature)?;
 
-    let is_valid = crate::utils::verify_winternitz_signature(&wallet.pq_owner, &message, &signature)?;
-    if !is_valid {
-        return Err(QuipError::InvalidWotsSignature.into());
-    }
-
-    // Transfer fee from payer to factory
-    crate::utils::transfer_value(payer_info, factory_info, factory.transfer_fee)?;
-
-    // Update accumulated fees counter
-    factory.accumulated_fees = factory
-        .accumulated_fees
-        .checked_add(factory.transfer_fee)
-        .ok_or(ProgramError::ArithmeticOverflow)?;
-
-    // Update wallet state
-    wallet.pq_owner = pq_next;
-    wallet.transaction_count = wallet
-        .transaction_count
-        .checked_add(1)
-        .ok_or(ProgramError::ArithmeticOverflow)?;
-    wallet.last_activity = 0; // TODO: Get current timestamp
-
-    // Serialize updated states
-    let mut factory_data = factory_info.try_borrow_mut_data()?;
-    factory.serialize(&mut &mut factory_data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
-
-    let mut wallet_data = wallet_info.try_borrow_mut_data()?;
-    wallet.serialize(&mut &mut wallet_data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    // Transfer fee from wallet to factory
+    crate::utils::transfer_value(wallet_info, factory_info, factory.transfer_fee)?;
 
     // Transfer the amount from wallet to recipient
     crate::utils::transfer_value(wallet_info, recipient_info, amount)?;
+
+    // Update factory fees
+    factory.accumulate_fee(factory.transfer_fee);
+
+    // Update wallet state
+    wallet.rotate_key(pq_next);
+    wallet.increment_transaction_count();
+    wallet.last_activity = get_bitcoin_block_height() as i64;
+
+    // Serialize updated states
+    save_state(&factory, factory_info)?;
+    save_state(&wallet, wallet_info)?;
 
     msg!(
         "Transfer of {} to {} executed with vault_id: {}",
@@ -399,63 +388,35 @@ fn process_execute_with_winternitz<'a>(
     accounts: &'a [AccountInfo<'a>],
     pq_next: WinternitzPublicKey,
     vault_id: [u8; 32],
+    instruction_data: Vec<u8>,
     account_metas: Vec<CpiAccountMeta>,
+    signature: WinternitzSignature,
 ) -> ProgramResult {
     let account_info_iter = &mut accounts.iter();
     let factory_info = next_account_info(account_info_iter)?;
     let wallet_info = next_account_info(account_info_iter)?;
     let target_program_info = next_account_info(account_info_iter)?;
-    let payer_info = next_account_info(account_info_iter)?;
-    let _system_program_info = next_account_info(account_info_iter)?;
-    let signature_storage_info = next_account_info(account_info_iter)?;
-    let opdata_storage_info = next_account_info(account_info_iter)?;
+    let owner_info = next_account_info(account_info_iter)?;
+    let system_program_info = next_account_info(account_info_iter)?;
 
-    // Verify payer is signer
-    if !payer_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    // Verify owner is signer
+    require_signer(owner_info).map_err(|_| QuipError::UnauthorizedSigner)?;
 
-    let payer_bytes = pubkey_to_bytes(payer_info.key);
+    // Verify system program
+    crate::utils::verify_system_program(system_program_info)?;
 
-    // Verify account derivations
-    crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
-    crate::utils::verify_wallet_address(program_id, &payer_bytes, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
-    crate::utils::verify_signature_storage_address(program_id, &payer_bytes, &pubkey_to_bytes(signature_storage_info.key))?;
-    crate::utils::verify_opdata_storage_address(program_id, &payer_bytes, &pubkey_to_bytes(opdata_storage_info.key))?;
+    let owner = pubkey_to_bytes(owner_info.key);
+
+    // Verify account derivations (implies program ownership for PDAs)
+    let _ = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    let _ = crate::utils::verify_wallet_address(program_id, &owner, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
 
     // Load states
-    let factory_data = factory_info.try_borrow_data()?;
-    let mut factory = QuipFactory::try_from_slice(&factory_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
+    let mut factory: QuipFactory = load_state(factory_info)?;
+    let mut wallet: QuipWallet = load_state(wallet_info)?;
 
-    let wallet_data = wallet_info.try_borrow_data()?;
-    let mut wallet = QuipWallet::try_from_slice(&wallet_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(wallet_data);
-
-    let sig_data = signature_storage_info.try_borrow_data()?;
-    let signature_storage = SignatureStorage::try_from_slice(&sig_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(sig_data);
-
-    let op_data = opdata_storage_info.try_borrow_data()?;
-    let opdata_storage = OpdataStorage::try_from_slice(&op_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(op_data);
-
-    // Verify payer is wallet owner
-    if pubkey_to_bytes(payer_info.key) != wallet.owner {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
-
-    // Verify storages are initialized
-    if !signature_storage.is_initialized {
-        return Err(QuipError::SignatureStorageNotInitialized.into());
-    }
-    if !opdata_storage.is_initialized {
-        return Err(QuipError::OpdataStorageNotInitialized.into());
-    }
+    // Pre-check owner balance for execute fee (owner pays, not wallet)
+    crate::utils::check_sufficient_balance(owner_info, factory.execute_fee)?;
 
     // Collect remaining accounts for CPI
     let remaining_accounts: Vec<&AccountInfo> = account_info_iter.collect();
@@ -471,51 +432,44 @@ fn process_execute_with_winternitz<'a>(
         .map(|a| pubkey_to_bytes(a.key))
         .collect();
 
-    // Create and verify signature
-    let signature = WinternitzSignature {
-        signature_data: signature_storage.signature_data.clone(),
-    };
+    // Verify signature
     let target_bytes = pubkey_to_bytes(target_program_info.key);
     let message = crate::utils::create_execute_message(
         &wallet.pq_owner,
         &pq_next,
         &target_bytes,
-        &opdata_storage.opdata,
+        &instruction_data,
         &account_pubkeys,
         &account_metas,
     );
+    require_valid_signature(&wallet.pq_owner, &message, &signature)?;
 
-    let is_valid = crate::utils::verify_winternitz_signature(&wallet.pq_owner, &message, &signature)?;
-    if !is_valid {
-        return Err(QuipError::InvalidWotsSignature.into());
-    }
+    // Copy values needed for wallet_seeds before mutating wallet
+    let wallet_owner = wallet.owner;
+    let wallet_bump = wallet.bump;
 
-    // Transfer execute fee from payer to factory
-    crate::utils::transfer_value(payer_info, factory_info, factory.execute_fee)?;
+    // Transfer execute fee from owner to factory
+    crate::utils::transfer_value_from_signer(owner_info, factory_info, factory.execute_fee)?;
 
-    // Update accumulated fees counter
-    factory.accumulated_fees = factory
-        .accumulated_fees
-        .checked_add(factory.execute_fee)
-        .ok_or(ProgramError::ArithmeticOverflow)?;
+    // Update factory fees
+    factory.accumulate_fee(factory.execute_fee);
 
     // Update wallet state
-    wallet.pq_owner = pq_next;
-    wallet.transaction_count = wallet
-        .transaction_count
-        .checked_add(1)
-        .ok_or(ProgramError::ArithmeticOverflow)?;
-    wallet.last_activity = 0; // TODO: Get current timestamp
+    wallet.rotate_key(pq_next);
+    wallet.increment_transaction_count();
+    wallet.last_activity = get_bitcoin_block_height() as i64;
 
     // Serialize updated states
-    let mut factory_data = factory_info.try_borrow_mut_data()?;
-    factory.serialize(&mut &mut factory_data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
+    save_state(&factory, factory_info)?;
+    save_state(&wallet, wallet_info)?;
 
-    let mut wallet_data = wallet_info.try_borrow_mut_data()?;
-    wallet.serialize(&mut &mut wallet_data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    // Build wallet PDA seeds for signing (uses copied values)
+    let wallet_seeds: &[&[u8]] = &[
+        b"wallet",
+        wallet_owner.as_ref(),
+        vault_id.as_ref(),
+        &[wallet_bump],
+    ];
 
     // Build the CPI instruction
     let cpi_account_metas: Vec<AccountMeta> = remaining_accounts
@@ -531,16 +485,16 @@ fn process_execute_with_winternitz<'a>(
     let cpi_instruction = Instruction {
         program_id: target_program_info.key.clone(),
         accounts: cpi_account_metas,
-        data: opdata_storage.opdata.clone(),
+        data: instruction_data,
     };
 
-    // Execute CPI using ArchVM's invoke mechanism
-    // Convert Vec<&AccountInfo> to Vec<AccountInfo> for invoke
+    // Execute CPI using ArchVM's invoke_signed mechanism
+    // The wallet PDA must sign for this CPI (using wallet_seeds defined above)
     let cpi_account_infos: Vec<AccountInfo> = remaining_accounts
         .iter()
         .map(|a| (*a).clone())
         .collect();
-    invoke(&cpi_instruction, &cpi_account_infos)?;
+    invoke_signed(&cpi_instruction, &cpi_account_infos, &[wallet_seeds])?;
 
     msg!(
         "Execute CPI to {} with vault_id: {}",
@@ -555,179 +509,33 @@ fn process_change_pq_owner<'a>(
     accounts: &'a [AccountInfo<'a>],
     vault_id: [u8; 32],
     pq_next: WinternitzPublicKey,
+    signature: WinternitzSignature,
 ) -> ProgramResult {
     let account_info_iter = &mut accounts.iter();
-    let _factory_info = next_account_info(account_info_iter)?;
     let wallet_info = next_account_info(account_info_iter)?;
-    let payer_info = next_account_info(account_info_iter)?;
-    let signature_storage_info = next_account_info(account_info_iter)?;
+    let owner_info = next_account_info(account_info_iter)?;
 
-    // Verify payer is signer
-    if !payer_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    // Verify owner is signer
+    require_signer(owner_info).map_err(|_| QuipError::UnauthorizedSigner)?;
 
-    let payer_bytes = pubkey_to_bytes(payer_info.key);
+    // Verify wallet address derivation (implies program ownership for PDAs)
+    let _ = crate::utils::verify_wallet_address(program_id, &pubkey_to_bytes(owner_info.key), &vault_id, &pubkey_to_bytes(wallet_info.key))?;
 
-    // Verify account derivations
-    crate::utils::verify_wallet_address(program_id, &payer_bytes, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
-    crate::utils::verify_signature_storage_address(program_id, &payer_bytes, &pubkey_to_bytes(signature_storage_info.key))?;
+    // Load wallet state
+    let mut wallet: QuipWallet = load_state(wallet_info)?;
 
-    // Load states
-    let wallet_data = wallet_info.try_borrow_data()?;
-    let mut wallet = QuipWallet::try_from_slice(&wallet_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(wallet_data);
-
-    let sig_data = signature_storage_info.try_borrow_data()?;
-    let signature_storage = SignatureStorage::try_from_slice(&sig_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(sig_data);
-
-    // Verify payer is wallet owner
-    if pubkey_to_bytes(payer_info.key) != wallet.owner {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
-
-    // Verify signature storage is initialized
-    if !signature_storage.is_initialized {
-        return Err(QuipError::SignatureStorageNotInitialized.into());
-    }
-
-    // Create and verify signature
-    let signature = WinternitzSignature {
-        signature_data: signature_storage.signature_data.clone(),
-    };
+    // Verify signature
     let message = crate::utils::create_change_owner_message(&wallet.pq_owner, &pq_next);
-
-    let is_valid = crate::utils::verify_winternitz_signature(&wallet.pq_owner, &message, &signature)?;
-    if !is_valid {
-        return Err(QuipError::InvalidWotsSignature.into());
-    }
+    require_valid_signature(&wallet.pq_owner, &message, &signature)?;
 
     // Update wallet state
-    wallet.pq_owner = pq_next;
-    wallet.last_activity = 0; // TODO: Get current timestamp
+    wallet.rotate_key(pq_next);
+    wallet.last_activity = get_bitcoin_block_height() as i64;
 
     // Serialize updated state
-    let mut wallet_data = wallet_info.try_borrow_mut_data()?;
-    wallet.serialize(&mut &mut wallet_data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    save_state(&wallet, wallet_info)?;
 
     msg!("Post-quantum owner changed");
-    Ok(())
-}
-
-fn process_store_signature<'a>(
-    program_id: &Pubkey,
-    accounts: &'a [AccountInfo<'a>],
-    chunk_data: Vec<u8>,
-    is_first_chunk: bool,
-) -> ProgramResult {
-    let account_info_iter = &mut accounts.iter();
-    let signature_storage_info = next_account_info(account_info_iter)?;
-    let payer_info = next_account_info(account_info_iter)?;
-    let _system_program_info = next_account_info(account_info_iter)?;
-
-    // Verify payer is signer
-    if !payer_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
-
-    // Verify signature storage derivation
-    let payer_bytes = pubkey_to_bytes(payer_info.key);
-    crate::utils::verify_signature_storage_address(program_id, &payer_bytes, &pubkey_to_bytes(signature_storage_info.key))?;
-
-    let mut storage = if is_first_chunk {
-        // Initialize new storage
-        SignatureStorage {
-            is_initialized: true,
-            signature_data: Vec::new(),
-        }
-    } else {
-        // Load existing storage
-        let data = signature_storage_info.try_borrow_data()?;
-        let storage = SignatureStorage::try_from_slice(&data)
-            .map_err(|_| ProgramError::InvalidAccountData)?;
-        drop(data);
-        if !storage.is_initialized {
-            return Err(QuipError::SignatureStorageNotInitialized.into());
-        }
-        storage
-    };
-
-    // Append chunk data
-    storage.signature_data.extend_from_slice(&chunk_data);
-
-    // Validate size
-    if storage.signature_data.len() > SignatureStorage::MAX_SIGNATURE_SIZE {
-        return Err(QuipError::SignatureDataTooLarge.into());
-    }
-
-    // Serialize updated storage
-    let mut data = signature_storage_info.try_borrow_mut_data()?;
-    storage.serialize(&mut &mut data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-
-    msg!(
-        "Stored signature chunk, total size: {}",
-        storage.signature_data.len()
-    );
-    Ok(())
-}
-
-fn process_store_opdata<'a>(
-    program_id: &Pubkey,
-    accounts: &'a [AccountInfo<'a>],
-    opdata_chunk: Vec<u8>,
-    is_first_chunk: bool,
-) -> ProgramResult {
-    let account_info_iter = &mut accounts.iter();
-    let opdata_storage_info = next_account_info(account_info_iter)?;
-    let payer_info = next_account_info(account_info_iter)?;
-    let _system_program_info = next_account_info(account_info_iter)?;
-
-    // Verify payer is signer
-    if !payer_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
-
-    // Verify opdata storage derivation
-    let payer_bytes = pubkey_to_bytes(payer_info.key);
-    crate::utils::verify_opdata_storage_address(program_id, &payer_bytes, &pubkey_to_bytes(opdata_storage_info.key))?;
-
-    let mut storage = if is_first_chunk {
-        // Initialize new storage
-        OpdataStorage {
-            is_initialized: true,
-            opdata: Vec::new(),
-        }
-    } else {
-        // Load existing storage
-        let data = opdata_storage_info.try_borrow_data()?;
-        let storage = OpdataStorage::try_from_slice(&data)
-            .map_err(|_| ProgramError::InvalidAccountData)?;
-        drop(data);
-        if !storage.is_initialized {
-            return Err(QuipError::OpdataStorageNotInitialized.into());
-        }
-        storage
-    };
-
-    // Append chunk data
-    storage.opdata.extend_from_slice(&opdata_chunk);
-
-    // Validate size
-    if storage.opdata.len() > OpdataStorage::MAX_OPDATA_SIZE {
-        return Err(QuipError::ChunkDataTooLarge.into());
-    }
-
-    // Serialize updated storage
-    let mut data = opdata_storage_info.try_borrow_mut_data()?;
-    storage.serialize(&mut &mut data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-
-    msg!("Stored opdata chunk, total size: {}", storage.opdata.len());
     Ok(())
 }
 
@@ -742,24 +550,15 @@ fn process_update_fees<'a>(
     let factory_info = next_account_info(account_info_iter)?;
     let admin_info = next_account_info(account_info_iter)?;
 
-    // Verify factory account derivation
-    crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    // Verify factory account derivation (implies program ownership for PDAs)
+    let _ = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
 
     // Verify admin is signer
-    if !admin_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    require_signer(admin_info).map_err(|_| QuipError::UnauthorizedSigner)?;
 
-    // Load factory
-    let factory_data = factory_info.try_borrow_data()?;
-    let mut factory = QuipFactory::try_from_slice(&factory_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
-
-    // Verify admin matches
-    if pubkey_to_bytes(admin_info.key) != factory.admin {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    // Load factory and verify admin
+    let mut factory: QuipFactory = load_state(factory_info)?;
+    require_admin(&factory, &pubkey_to_bytes(admin_info.key))?;
 
     // Update fees
     factory.creation_fee = creation_fee;
@@ -767,9 +566,7 @@ fn process_update_fees<'a>(
     factory.execute_fee = execute_fee;
 
     // Serialize updated factory
-    let mut data = factory_info.try_borrow_mut_data()?;
-    factory.serialize(&mut &mut data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    save_state(&factory, factory_info)?;
 
     msg!(
         "Fees updated: creation={}, transfer={}, execute={}",
@@ -791,28 +588,20 @@ fn process_withdraw_fees<'a>(
     let recipient_info = next_account_info(account_info_iter)?;
 
     // Verify factory account derivation
-    crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    let _ = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
 
     // Verify admin is signer
-    if !admin_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    require_signer(admin_info).map_err(|_| QuipError::UnauthorizedSigner)?;
 
-    // Load factory
-    let factory_data = factory_info.try_borrow_data()?;
-    let mut factory = QuipFactory::try_from_slice(&factory_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
+    // Load factory and verify admin
+    let mut factory: QuipFactory = load_state(factory_info)?;
+    require_admin(&factory, &pubkey_to_bytes(admin_info.key))?;
 
-    // Verify admin matches
-    if pubkey_to_bytes(admin_info.key) != factory.admin {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
-
-    // Verify sufficient fees
+    // Verify sufficient fees (both tracked and actual balance)
     if factory.accumulated_fees < amount {
         return Err(QuipError::InsufficientFunds.into());
     }
+    crate::utils::check_sufficient_balance(factory_info, amount)?;
 
     // Deduct fees
     factory.accumulated_fees = factory
@@ -820,13 +609,11 @@ fn process_withdraw_fees<'a>(
         .checked_sub(amount)
         .ok_or(ProgramError::ArithmeticOverflow)?;
 
-    // Serialize updated factory
-    let mut data = factory_info.try_borrow_mut_data()?;
-    factory.serialize(&mut &mut data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-
     // Transfer the fees from factory to recipient
     crate::utils::transfer_value(factory_info, recipient_info, amount)?;
+
+    // Serialize updated factory (after transfer to ensure state consistency)
+    save_state(&factory, factory_info)?;
 
     msg!("Withdrew {} fees", amount);
     Ok(())
@@ -842,32 +629,21 @@ fn process_transfer_ownership<'a>(
     let admin_info = next_account_info(account_info_iter)?;
 
     // Verify factory account derivation
-    crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    let _ = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
 
     // Verify admin is signer
-    if !admin_info.is_signer {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    require_signer(admin_info).map_err(|_| QuipError::UnauthorizedSigner)?;
 
-    // Load factory
-    let factory_data = factory_info.try_borrow_data()?;
-    let mut factory = QuipFactory::try_from_slice(&factory_data)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
-    drop(factory_data);
-
-    // Verify admin matches
-    if pubkey_to_bytes(admin_info.key) != factory.admin {
-        return Err(QuipError::UnauthorizedSigner.into());
-    }
+    // Load factory and verify admin
+    let mut factory: QuipFactory = load_state(factory_info)?;
+    require_admin(&factory, &pubkey_to_bytes(admin_info.key))?;
 
     // Update admin
     let old_admin = factory.admin;
     factory.admin = new_admin;
 
     // Serialize updated factory
-    let mut data = factory_info.try_borrow_mut_data()?;
-    factory.serialize(&mut &mut data[..])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    save_state(&factory, factory_info)?;
 
     msg!(
         "Ownership transferred from {} to {}",
@@ -875,4 +651,326 @@ fn process_transfer_ownership<'a>(
         hex::encode(new_admin)
     );
     Ok(())
+}
+
+/// Process a BTC transfer from a Quip wallet using WOTS+ signature authorization.
+///
+/// This function builds and signs a Bitcoin transaction that transfers funds from
+/// the wallet to a recipient. The wallet can spend either its anchor UTXO or any
+/// non-anchor UTXO it owns.
+///
+/// # Key Constraints
+///
+/// - **Anchor UTXO**: Must always leave >= dust (330 sats) as change to keep the
+///   wallet account anchored.
+/// - **Non-anchor UTXO**: Can be fully spent (change = 0) since the wallet remains
+///   anchored to its primary UTXO.
+/// - **WOTS+ Key Rotation**: The signing key is rotated after each transaction for
+///   quantum resistance. Each key can only be used once.
+///
+/// # Accounts
+///
+/// 0. `[writable]` Factory - Program state, receives transfer fee
+/// 1. `[writable]` Wallet - The wallet PDA being spent from
+/// 2. `[writable, signer]` Owner - Pays Arch tx fees and lamport transfer fee
+/// 3. `[]` System Program
+fn process_btc_transfer_with_winternitz<'a>(
+    program_id: &Pubkey,
+    accounts: &'a [AccountInfo<'a>],
+    vault_id: [u8; 32],
+    pq_next: WinternitzPublicKey,
+    amount: u64,
+    recipient_script_pubkey: Vec<u8>,
+    fee_tx: Vec<u8>,
+    source_utxo: arch_program::utxo::UtxoMeta,
+    signature: WinternitzSignature,
+) -> ProgramResult {
+    let account_info_iter = &mut accounts.iter();
+    let factory_info = next_account_info(account_info_iter)?;
+    let wallet_info = next_account_info(account_info_iter)?;
+    // The owner is also the Arch tx fee payer. Since fee payers are implicitly
+    // writable in Arch, the owner must be anchored to a UTXO and included in
+    // the BTC transaction. Signed via sign_input + invoke (system-owned).
+    let owner_info = next_account_info(account_info_iter)?;
+    let system_program_info = next_account_info(account_info_iter)?;
+
+    // Verify system program
+    crate::utils::verify_system_program(system_program_info)?;
+
+    let owner_bytes = pubkey_to_bytes(owner_info.key);
+
+    // Verify account derivations (implies program ownership and wallet belongs to owner_bytes)
+    let _ = crate::utils::verify_factory_address(program_id, &pubkey_to_bytes(factory_info.key))?;
+    let _ = crate::utils::verify_wallet_address(program_id, &owner_bytes, &vault_id, &pubkey_to_bytes(wallet_info.key))?;
+
+    // Load states
+    let mut factory: QuipFactory = load_state(factory_info)?;
+    let mut wallet: QuipWallet = load_state(wallet_info)?;
+
+    // Pre-check owner lamport balance for transfer fee (owner pays, not wallet)
+    crate::utils::check_sufficient_balance(owner_info, factory.transfer_fee)?;
+
+    // Validate inputs
+    if amount == 0 {
+        return Err(QuipError::ZeroAmountTransfer.into());
+    }
+    if recipient_script_pubkey.is_empty() {
+        return Err(QuipError::EmptyRecipientScript.into());
+    }
+
+    // Validate UTXO ownership - the source UTXO must belong to the wallet
+    if !validate_utxo_ownership(&source_utxo, wallet_info.key) {
+        return Err(QuipError::UtxoNotOwnedByWallet.into());
+    }
+
+    // Determine if this is the anchor UTXO (the UTXO that anchors the wallet account)
+    let is_anchor_utxo = source_utxo.txid() == wallet_info.utxo.txid()
+        && source_utxo.vout() == wallet_info.utxo.vout();
+
+    // Verify WOTS+ signature (includes source_utxo for replay protection)
+    let message = crate::utils::create_btc_transfer_message(
+        &wallet.pq_owner,
+        &pq_next,
+        &recipient_script_pubkey,
+        amount,
+        &source_utxo,
+    );
+    require_valid_signature(&wallet.pq_owner, &message, &signature)?;
+
+    // Get source UTXO value
+    let utxo_value = get_bitcoin_tx_output_value(
+        source_utxo.txid_big_endian(),
+        source_utxo.vout(),
+    )
+    .ok_or::<ProgramError>(QuipError::InsufficientBtcBalance.into())?;
+
+    // Calculate change and validate based on UTXO type
+    let change = utxo_value
+        .checked_sub(amount)
+        .ok_or::<ProgramError>(QuipError::InsufficientBtcBalance.into())?;
+
+    // Anchor UTXO: must keep >= dust limit (cannot close account)
+    let anchor_insufficient = is_anchor_utxo && change < BTC_DUST_LIMIT;
+    if anchor_insufficient {
+        return Err(QuipError::AnchorChangeBelowDustLimit.into());
+    }
+
+    // Non-anchor UTXO: full spend OK (change=0), otherwise change >= dust limit
+    let non_anchor_dust = !is_anchor_utxo && change > 0 && change < BTC_DUST_LIMIT;
+    if non_anchor_dust {
+        return Err(QuipError::ChangeBelowDustLimit.into());
+    }
+
+    // Deserialize the fee transaction and extract its first input as the fee input
+    let fee_transaction: Transaction = bitcoin::consensus::deserialize(&fee_tx)
+        .map_err(|_| ProgramError::InvalidInstructionData)?;
+    let fee_input = fee_transaction.input.first()
+        .ok_or(ProgramError::InvalidInstructionData)?
+        .clone();
+
+    // --- State mutations (must happen BEFORE add_state_transition) ---
+
+    // Charge lamport transfer fee from owner to factory.
+    // Owner is a system-owned signer, so we use the system program transfer.
+    crate::utils::transfer_value_from_signer(owner_info, factory_info, factory.transfer_fee)?;
+
+    // Update factory accumulated fees
+    factory.accumulate_fee(factory.transfer_fee);
+
+    // Rotate WOTS+ key (critical: each key must only be used once)
+    wallet.rotate_key(pq_next);
+    wallet.increment_transaction_count();
+    wallet.last_activity = get_bitcoin_block_height() as i64;
+
+    // Serialize updated states
+    save_state(&factory, factory_info)?;
+    save_state(&wallet, wallet_info)?;
+
+    // --- Build Bitcoin transaction ---
+    //
+    // TRANSACTION LAYOUT
+    // ==================
+    //
+    // The Arch runtime requires that each account's input and output are at matching
+    // indices (Input N / Output N) for UTXO tracking. We place account pass-through
+    // outputs first, then variable outputs (change/recipient) last.
+    //
+    // Case 1: ANCHOR UTXO spending
+    //   Input 0 / Output 0 : wallet (change = utxo_value - amount, must be >= dust)
+    //   Input 1 / Output 1 : factory (pass-through)
+    //   Input 2 / Output 2 : owner (pass-through)
+    //   Input 3            : fee input (unsigned)
+    //   Output 3           : recipient
+    //
+    // Case 2: NON-ANCHOR UTXO with change (change > 0)
+    //   Input 0 / Output 0 : wallet anchor (pass-through, unchanged)
+    //   Input 1 / Output 1 : factory (pass-through)
+    //   Input 2 / Output 2 : owner (pass-through)
+    //   Input 3            : non-anchor UTXO (fully consumed)
+    //   Input 4            : fee input (unsigned)
+    //   Output 3           : wallet change
+    //   Output 4           : recipient
+    //
+    // Case 3: NON-ANCHOR UTXO full spend (change = 0)
+    //   Input 0 / Output 0 : wallet anchor (pass-through, unchanged)
+    //   Input 1 / Output 1 : factory (pass-through)
+    //   Input 2 / Output 2 : owner (pass-through)
+    //   Input 3            : non-anchor UTXO (fully consumed)
+    //   Input 4            : fee input (unsigned)
+    //   Output 3           : recipient (no change output)
+
+    let wallet_script_bytes = get_account_script_pubkey(wallet_info.key);
+    let wallet_script = ScriptBuf::from_bytes(wallet_script_bytes.to_vec());
+
+    // Get anchor UTXO value (needed for both layouts)
+    // Reuse already-fetched value when spending the anchor UTXO
+    let anchor_utxo_value = if is_anchor_utxo {
+        utxo_value
+    } else {
+        get_bitcoin_tx_output_value(
+            wallet_info.utxo.txid_big_endian(),
+            wallet_info.utxo.vout(),
+        )
+        .ok_or::<ProgramError>(QuipError::InsufficientBtcBalance.into())?
+    };
+
+    // Determine wallet anchor output value
+    let wallet_anchor_output_value = if is_anchor_utxo {
+        // Spending the anchor UTXO: change goes to anchor output
+        change
+    } else {
+        // Not spending anchor: anchor passes through unchanged
+        anchor_utxo_value
+    };
+
+    let mut btc_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            // Input 0: wallet's anchor UTXO
+            TxIn {
+                previous_output: OutPoint {
+                    txid: wallet_info.utxo.to_txid(),
+                    vout: wallet_info.utxo.vout(),
+                },
+                script_sig: ScriptBuf::default(),
+                sequence: Sequence::MAX,
+                witness: Witness::default(),
+            },
+        ],
+        output: vec![
+            // Output 0: wallet anchor (change if spending anchor, pass-through otherwise)
+            TxOut {
+                value: Amount::from_sat(wallet_anchor_output_value),
+                script_pubkey: wallet_script.clone(),
+            },
+        ],
+    };
+
+    // Input 1 + Output 1: factory state transition (pass-through)
+    add_state_transition(&mut btc_tx, factory_info)?;
+
+    // Input 2 + Output 2: owner pass-through (signed via sign_input)
+    let owner_utxo_value = get_bitcoin_tx_output_value(
+        owner_info.utxo.txid_big_endian(),
+        owner_info.utxo.vout(),
+    )
+    .ok_or::<ProgramError>(QuipError::InsufficientBtcBalance.into())?;
+    btc_tx.input.push(TxIn {
+        previous_output: OutPoint {
+            txid: owner_info.utxo.to_txid(),
+            vout: owner_info.utxo.vout(),
+        },
+        script_sig: ScriptBuf::default(),
+        sequence: Sequence::MAX,
+        witness: Witness::default(),
+    });
+    btc_tx.output.push(TxOut {
+        value: Amount::from_sat(owner_utxo_value),
+        script_pubkey: ScriptBuf::from_bytes(
+            get_account_script_pubkey(owner_info.key).to_vec(),
+        ),
+    });
+
+    // For non-anchor UTXO: add source_utxo as Input 3
+    if !is_anchor_utxo {
+        btc_tx.input.push(TxIn {
+            previous_output: OutPoint {
+                txid: source_utxo.to_txid(),
+                vout: source_utxo.vout(),
+            },
+            script_sig: ScriptBuf::default(),
+            sequence: Sequence::MAX,
+            witness: Witness::default(),
+        });
+    }
+
+    // For non-anchor UTXO with change: add wallet change output at index 3
+    if !is_anchor_utxo && change > 0 {
+        btc_tx.output.push(TxOut {
+            value: Amount::from_sat(change),
+            script_pubkey: wallet_script.clone(),
+        });
+    }
+
+    // Recipient output
+    btc_tx.output.push(TxOut {
+        value: Amount::from_sat(amount),
+        script_pubkey: ScriptBuf::from_bytes(recipient_script_pubkey.clone()),
+    });
+
+    // Fee input: Input 3 for anchor, Input 4 for non-anchor
+    btc_tx.input.push(fee_input);
+
+    // Threshold-sign program-owned PDA inputs (wallet + factory)
+    let inputs_to_sign = build_inputs_to_sign(wallet_info.key, factory_info.key, is_anchor_utxo);
+    set_transaction_to_sign(accounts, &btc_tx, &inputs_to_sign)?;
+
+    // Sign the owner's BTC input (index 2). The owner is system-owned,
+    // not a program PDA, so it can't be included in InputToSign. Instead we use
+    // sign_input + invoke, which delegates signing to the system program using
+    // the owner's signer authority from the Arch transaction.
+    let ix = sign_input(2, owner_info.key);
+    invoke(&ix, &[owner_info.clone()])?;
+
+    msg!(
+        "BTC transfer of {} sats with vault_id: {}",
+        amount,
+        hex::encode(vault_id)
+    );
+    Ok(())
+}
+
+// =============================================================================
+// Helper Functions
+// =============================================================================
+
+/// Build the InputToSign array for BTC transfer transactions.
+///
+/// CRITICAL - InputToSign Ordering:
+/// The Arch runtime updates account.utxo to (txid, index) for EACH InputToSign entry,
+/// meaning the LAST entry for a given signer determines the account's final UTXO.
+///
+/// For non-anchor spending, the wallet signs TWO inputs (index 0 and index 3).
+/// We must order them so index 0 (anchor) is signed LAST, ensuring wallet.utxo
+/// points to Output 0 (the anchor pass-through) rather than Output 3 (recipient).
+///
+/// This allows full spending of non-anchor UTXOs while preserving the wallet's anchor.
+fn build_inputs_to_sign(
+    wallet_key: &Pubkey,
+    factory_key: &Pubkey,
+    is_anchor_utxo: bool,
+) -> Vec<InputToSign> {
+    if is_anchor_utxo {
+        vec![
+            InputToSign { index: 0, signer: wallet_key.clone() },
+            InputToSign { index: 1, signer: factory_key.clone() },
+        ]
+    } else {
+        vec![
+            InputToSign { index: 3, signer: wallet_key.clone() }, // non-anchor (first)
+            InputToSign { index: 1, signer: factory_key.clone() },
+            InputToSign { index: 0, signer: wallet_key.clone() }, // anchor (last)
+        ]
+    }
 }
