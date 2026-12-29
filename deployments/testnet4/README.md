@@ -1,22 +1,22 @@
 # Testnet4 Deployment
 
-Deployed: 2026-03-10
+Deployed: 2026-05-06
 
 ## Program
 
 | Field | Value |
 |-------|-------|
-| Program ID (base58) | `8t9HbEkfgYLgDbmPy1nLsQKagoS1mEkTv6Co9fvZcAch` |
-| Program ID (hex) | `751bcc7e4b7a69d64f68b22580ef270d9c1134ce7d0ab8aacf569bb4ec09d772` |
+| Program ID (base58) | `AaKCZHQPVaByGTTyhx52iDsEZ1ZAtS5dEKrGxs1FDUA6` |
+| Program ID (hex) | `8e41ed4f9f278cd8ebafc6d873803774abd8457b7fb3eb693f23f8e0caa1889b` |
 
 ## Factory
 
 | Field | Value |
 |-------|-------|
-| Address (base58) | `9mx2q1tCkAbkQqVb9WzzURiqcCvitwCD7NZuHoaMfgyq` |
-| Address (hex) | `94b280a86e216d3503d288e78818e2efdb053569fda30c1e9fd6624db77ab59a` |
-| UTXO | `e720dfca01370522ae80c4f486dd707ca5fc9dadab5007fc9c3c450ba8169b98:0` |
-| BTC Address | `tb1pjjtsr22r335ysru63ne8szh3wlks565k0mgcxg05lkvfckcdte6qcgsuvk` |
+| Address (base58) | `52KUxzgHy7tGsQkTcSceLo2PFhpQ5qfhGZSkN2FbDGcs` |
+| Address (hex) | `3bc539f2df1e04046b336dc1b08d584a84c74f2f5e0a9716be5b80382764a1bc` |
+| UTXO | `c55af455c63c3a4753379ad478b3db7ff0a3b1e3c6d43ced6ad554a6f1acdaab:0` |
+| BTC Address | `tb1pz69d0alpn9hnk5lp5x3y6sxjxnglkfruanmqmywhkjtfcz4g943qqdm8fk` |
 
 ## Admin
 
@@ -44,6 +44,6 @@ Deployed: 2026-03-10
 ## Verification
 
 ```bash
-arch-cli show 8t9HbEkfgYLgDbmPy1nLsQKagoS1mEkTv6Co9fvZcAch  # Program
-arch-cli show 9mx2q1tCkAbkQqVb9WzzURiqcCvitwCD7NZuHoaMfgyq  # Factory
+arch-cli show AaKCZHQPVaByGTTyhx52iDsEZ1ZAtS5dEKrGxs1FDUA6  # Program
+arch-cli show 52KUxzgHy7tGsQkTcSceLo2PFhpQ5qfhGZSkN2FbDGcs  # Factory
 ```
